@@ -2,6 +2,8 @@ package com.miauto.app;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Base64;
@@ -159,16 +161,46 @@ public class IccoaManager {
     }
 
     public void setScreenSize(int w, int h) {
-        screenW = w; screenH = h; videoW = w; videoH = h;
-        // SDK 已初始化（还没连上手机）时，下一次投屏握手读的是它内部这两个字段。
+        int[] panel = resolvePanelSize();
+        screenW = panel[0];
+        screenH = panel[1];
+        videoW = panel[0];
+        videoH = panel[1];
+        log("setScreenSize: 使用面板可用区域 " + panel[0] + "x" + panel[1]
+                + "（调用方传入 " + w + "x" + h + "）");
         if (adapter != null) {
             try {
-                setField(adapter, "mVideoDisplayWidth", w);
-                setField(adapter, "mVideoDisplayHeight", h);
+                setField(adapter, "mVideoDisplayWidth", panel[0]);
+                setField(adapter, "mVideoDisplayHeight", panel[1]);
             } catch (Throwable t) {
                 log("更新投屏尺寸失败: " + t);
             }
         }
+    }
+
+    /**
+     * 读取车机面板的可用区域（不含系统栏/底部 dock），并归一化为“长边 x 短边”。
+     * 用 getMetrics 而不是 getRealMetrics：多屏/分屏或带底部 dock 的车机上，
+     * 这样拿到的就是实际能显示的区域，不会把画面画到 system bar 下面。
+     */
+    private int[] resolvePanelSize() {
+        try {
+            android.view.WindowManager wm =
+                    (android.view.WindowManager) appCtx.getSystemService(Context.WINDOW_SERVICE);
+            if (wm != null) {
+                android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+                wm.getDefaultDisplay().getMetrics(dm);
+                int w = Math.max(1, dm.widthPixels);
+                int h = Math.max(1, dm.heightPixels);
+                return new int[]{Math.max(w, h), Math.min(w, h)};
+            }
+        } catch (Throwable t) {
+            log("读取面板尺寸失败: " + t);
+        }
+        android.util.DisplayMetrics dm = appCtx.getResources().getDisplayMetrics();
+        int w = Math.max(1, dm.widthPixels);
+        int h = Math.max(1, dm.heightPixels);
+        return new int[]{Math.max(w, h), Math.min(w, h)};
     }
 
     private static Object field(Object target, String name) throws ReflectiveOperationException {
@@ -567,13 +599,85 @@ public class IccoaManager {
 
         @Override
         public UCarCommon.AudioAttributes getAudioAttributesByType(UCarCommon.AudioType type) {
-            return null;
+            return buildAudioAttributes(type);
         }
     };
 
     // ==================================================================
     // 配置构造（SDK 硬校验，越界即抛）
     // ==================================================================
+
+
+    /**
+     * C16 风格的按类型音频属性：导航(TTS)单独走 USAGE_ASSISTANCE_NAVIGATION_GUIDANCE，
+     * 音乐保持 USAGE_MEDIA，来电/铃声/通知/系统各自分流。
+     * 返回 null 时 SDK 会退回“一律媒体”，导航只能混在媒体里。
+     */
+    private static UCarCommon.AudioAttributes buildAudioAttributes(UCarCommon.AudioType type) {
+        int usage;
+        int contentType;
+        int focusGain;
+        int streamType;
+
+        if (type == UCarCommon.AudioType.STREAM_TTS) {
+            usage = AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE;
+            contentType = AudioAttributes.CONTENT_TYPE_SPEECH;
+            focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK;
+            streamType = AudioManager.STREAM_NOTIFICATION;
+        } else if (type == UCarCommon.AudioType.STREAM_AI_ASSISTANT) {
+            usage = AudioAttributes.USAGE_ASSISTANT;
+            contentType = AudioAttributes.CONTENT_TYPE_SPEECH;
+            focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT;
+            streamType = AudioManager.STREAM_ACCESSIBILITY;
+        } else if (type == UCarCommon.AudioType.STREAM_IP_CALL
+                || type == UCarCommon.AudioType.STREAM_MODEM_CALL) {
+            usage = AudioAttributes.USAGE_VOICE_COMMUNICATION;
+            contentType = AudioAttributes.CONTENT_TYPE_SPEECH;
+            focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE;
+            streamType = AudioManager.STREAM_VOICE_CALL;
+        } else if (type == UCarCommon.AudioType.STREAM_RING) {
+            usage = AudioAttributes.USAGE_ALARM;
+            contentType = AudioAttributes.CONTENT_TYPE_SONIFICATION;
+            focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT;
+            streamType = AudioManager.STREAM_RING;
+        } else if (type == UCarCommon.AudioType.STREAM_NOTIFICATION) {
+            usage = AudioAttributes.USAGE_NOTIFICATION;
+            contentType = AudioAttributes.CONTENT_TYPE_SONIFICATION;
+            focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK;
+            streamType = AudioManager.STREAM_NOTIFICATION;
+        } else if (type == UCarCommon.AudioType.STREAM_SYSTEM) {
+            usage = AudioAttributes.USAGE_NOTIFICATION_EVENT;
+            contentType = AudioAttributes.CONTENT_TYPE_SONIFICATION;
+            focusGain = AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK;
+            streamType = AudioManager.STREAM_SYSTEM;
+        } else {
+            usage = AudioAttributes.USAGE_MEDIA;
+            contentType = AudioAttributes.CONTENT_TYPE_MUSIC;
+            focusGain = AudioManager.AUDIOFOCUS_GAIN;
+            streamType = AudioManager.STREAM_MUSIC;
+        }
+
+        AudioAttributes aa = new AudioAttributes.Builder()
+                .setUsage(usage)
+                .setContentType(contentType)
+                .build();
+        // 编译期只能看到 stubs 里的无参构造，真正的 SDK dex 里是 (AudioAttributes,int,int)，
+        // 所以运行时用反射构造；失败则退回 SDK 默认属性（媒体）。
+        try {
+            Class<?> cls = Class.forName("com.ucar.vehiclesdk.UCarCommon$AudioAttributes");
+            java.lang.reflect.Constructor<?> ctor =
+                    cls.getConstructor(AudioAttributes.class, int.class, int.class);
+            return (UCarCommon.AudioAttributes) ctor.newInstance(aa, focusGain, streamType);
+        } catch (Throwable t) {
+            Log.w(TAG, "构造 UCar AudioAttributes 失败，退回 SDK 默认值: " + t);
+            try {
+                Class<?> cls = Class.forName("com.ucar.vehiclesdk.UCarCommon$AudioAttributes");
+                return (UCarCommon.AudioAttributes) cls.getConstructor().newInstance();
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+    }
 
     private UCarConfig buildConfig() {
         byte[] carId = generateCarId();
@@ -587,8 +691,11 @@ public class IccoaManager {
         int dpi = clamp(320, 120, 640);
         int realDpi = clamp(densityDpi, 120, 640);
         int fps = clamp(this.fps, 15, 60);
-        int sw = Math.max(1, screenW), sh = Math.max(1, screenH);
-        int vw = Math.max(1, videoW), vh = Math.max(1, videoH);
+        int[] panel = resolvePanelSize();
+        int sw = Math.max(1, panel[0]), sh = Math.max(1, panel[1]);
+        int vw = sw, vh = sh;
+        log("投屏配置: screen=" + sw + "x" + sh + " video=" + vw + "x" + vh
+                + " dpi=" + dpi + " realDpi=" + realDpi);
 
         UCarCommon.WorkMode workMode = new UCarCommon.WorkMode.Builder()
                 .setSupportNormalCast(true)
