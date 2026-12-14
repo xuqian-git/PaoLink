@@ -42,7 +42,7 @@ internal class WaitingPage(
         guide.addView(ui.text("支持小米 CarWith、OPPO Car+ 车联、vivo Jovi InCar", t.subtitle, Palette.TEXT_3))
         val steps = ui.vertical(if (t == Tier.TINY) 14 else 22)
         listOf(
-            "手机打开蓝牙和 Wi-Fi",
+            "手机打开蓝牙和 Wi-Fi，以及车机 Wi-Fi",
             "打开 CarWith、Car+ 车联或 Jovi InCar",
             "在附近设备里选「PaoLink」",
             "核对手机上的配对码和这里一致，点确认",
